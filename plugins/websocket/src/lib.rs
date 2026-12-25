@@ -9,18 +9,26 @@
     html_favicon_url = "https://github.com/tauri-apps/tauri/raw/dev/app-icon.png"
 )]
 
-use futures_util::{SinkExt, StreamExt, stream::SplitSink};
+use futures_util::{
+    SinkExt, StreamExt,
+    future::{Either, select},
+    stream::SplitSink,
+};
 use http::{
     HeaderMap,
     header::{HeaderName, HeaderValue},
 };
-use serde::{Deserialize, Serialize, ser::Serializer};
+use serde::{Deserialize, Serialize, de::Error as _, ser::Serializer};
 use tauri::{
-    AppHandle, Manager, Runtime, State, Window,
-    ipc::Channel,
+    AppHandle, Manager, Runtime, State, Webview,
+    ipc::{Invoke, InvokeBody, InvokeError, JavaScriptChannelId},
     plugin::{Builder as PluginBuilder, TauriPlugin},
+    webview::PageLoadEvent,
 };
-use tokio::{net::TcpStream, sync::Mutex};
+use tokio::{
+    net::TcpStream,
+    sync::{Mutex, watch},
+};
 #[cfg(any(
     feature = "rustls-tls",
     feature = "rustls-tls-native-roots",
@@ -43,7 +51,13 @@ use tokio_tungstenite::{
 };
 
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::pin::pin;
 use std::str::FromStr;
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
+
+#[cfg(test)]
+mod test;
 
 type Id = u32;
 type WebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -60,6 +74,8 @@ enum Error {
     InvalidHeaderValue(#[from] tokio_tungstenite::tungstenite::http::header::InvalidHeaderValue),
     #[error(transparent)]
     InvalidHeaderName(#[from] tokio_tungstenite::tungstenite::http::header::InvalidHeaderName),
+    #[error("the page that opened this connection was replaced")]
+    PageReplaced,
 }
 
 impl Serialize for Error {
@@ -72,7 +88,55 @@ impl Serialize for Error {
 }
 
 #[derive(Default)]
-struct ConnectionManager(Mutex<HashMap<Id, WebSocketWriter>>);
+struct ConnectionManager(Mutex<HashMap<Id, Connection>>);
+
+/// Its own lock, so a write the network holds up never holds up the others.
+#[derive(Clone)]
+struct Connection {
+    writer: Arc<Mutex<WebSocketWriter>>,
+    page: Page,
+}
+
+/// The page each webview shows, by webview label. A page's connections live as
+/// long as its sender: a page that is reloaded, or killed by the system and
+/// loaded again, never closes them itself.
+#[derive(Default)]
+struct Pages(StdMutex<HashMap<String, watch::Sender<()>>>);
+
+impl Pages {
+    fn current(&self, label: &str) -> Page {
+        let mut pages = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let page = pages
+            .entry(label.to_owned())
+            .or_insert_with(|| watch::channel(()).0);
+        Page(page.subscribe())
+    }
+
+    /// Ends every connection the webview's page opened, those still being made
+    /// included. What opens next belongs to the page that replaces it.
+    fn replace(&self, label: &str) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(label);
+    }
+}
+
+#[derive(Clone)]
+struct Page(watch::Receiver<()>);
+
+impl Page {
+    /// Runs `work` for as long as the page is there.
+    async fn run<T>(&mut self, work: impl Future<Output = T>) -> Result<T> {
+        // Nothing is ever sent: this resolves when the page's sender is dropped.
+        // Polled first, so work that is always ready can't starve it.
+        let replaced = pin!(self.0.changed());
+        match select(replaced, pin!(work)).await {
+            Either::Left(_) => Err(Error::PageReplaced),
+            Either::Right((output, _)) => Ok(output),
+        }
+    }
+}
 
 /// Default number of incoming messages retained per connection for replay.
 const DEFAULT_REPLAY_BUFFER_SIZE: usize = 256;
@@ -133,6 +197,11 @@ impl ReplayBuffersInner {
                 None => break,
             }
         }
+    }
+
+    fn remove(&mut self, id: Id) {
+        self.buffers.remove(&id);
+        self.order.retain(|kept| *kept != id);
     }
 }
 
@@ -236,14 +305,45 @@ enum WebSocketMessage {
     Close(Option<CloseFrame>),
 }
 
-#[tauri::command]
-async fn connect<R: Runtime>(
-    window: Window<R>,
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConnectArgs {
     url: String,
-    on_message: Channel<serde_json::Value>,
+    on_message: JavaScriptChannelId,
     config: Option<ConnectionConfig>,
+}
+
+/// Runs `connect` for the page that called it. `#[tauri::command]` would look
+/// that page up on a worker thread, where another may have replaced it already.
+fn invoke_connect<R: Runtime>(
+    Invoke {
+        message, resolver, ..
+    }: Invoke<R>,
+) {
+    let webview = message.webview();
+    let page = webview.state::<Pages>().current(webview.label());
+    let args = match message.payload() {
+        InvokeBody::Json(args) => ConnectArgs::deserialize(args),
+        InvokeBody::Raw(_) => Err(serde_json::Error::custom("expected JSON arguments")),
+    };
+    match args {
+        Ok(args) => resolver
+            .respond_async(async move { connect(webview, page, args).await.map_err(Into::into) }),
+        Err(error) => resolver.invoke_error(InvokeError::from_error(error)),
+    }
+}
+
+async fn connect<R: Runtime>(
+    webview: Webview<R>,
+    mut page: Page,
+    ConnectArgs {
+        url,
+        on_message,
+        config,
+    }: ConnectArgs,
 ) -> Result<Id> {
     let id = rand::random();
+    let on_message = on_message.channel_on::<_, serde_json::Value>(webview.clone());
     let replay_capacity = config
         .as_ref()
         .and_then(|c| c.replay_buffer_size)
@@ -258,8 +358,8 @@ async fn connect<R: Runtime>(
         }
     }
 
-    if let Some(state) = window.app_handle().try_state::<RequestCallback<R>>() {
-        (state.inner().0)(url, request.headers_mut(), window.app_handle());
+    if let Some(state) = webview.app_handle().try_state::<RequestCallback<R>>() {
+        (state.inner().0)(url, request.headers_mut(), webview.app_handle());
     }
 
     #[cfg(any(
@@ -267,7 +367,7 @@ async fn connect<R: Runtime>(
         feature = "rustls-tls-native-roots",
         feature = "native-tls"
     ))]
-    let tls_connector = match window.try_state::<TlsConnector>() {
+    let tls_connector = match webview.try_state::<TlsConnector>() {
         Some(tls_connector) => tls_connector.0.lock().await.clone(),
         None => None,
     };
@@ -277,32 +377,41 @@ async fn connect<R: Runtime>(
         feature = "rustls-tls-native-roots",
         feature = "native-tls"
     ))]
-    let (ws_stream, _) =
-        connect_async_tls_with_config(request, config.map(Into::into), false, tls_connector)
-            .await?;
+    let handshake =
+        connect_async_tls_with_config(request, config.map(Into::into), false, tls_connector);
     #[cfg(not(any(
         feature = "rustls-tls",
         feature = "rustls-tls-native-roots",
         feature = "native-tls"
     )))]
-    let (ws_stream, _) = connect_async_with_config(request, config.map(Into::into), false).await?;
+    let handshake = connect_async_with_config(request, config.map(Into::into), false);
+    let (ws_stream, _) = page.run(handshake).await??;
+
+    let (write, read) = ws_stream.split();
+    let connection = Connection {
+        writer: Arc::new(Mutex::new(write)),
+        page: page.clone(),
+    };
+    webview
+        .state::<ConnectionManager>()
+        .0
+        .lock()
+        .await
+        .insert(id, connection);
+    webview
+        .state::<ReplayBuffers>()
+        .0
+        .lock()
+        .await
+        .insert(id, ConnectionBuffer::new(replay_capacity));
 
     tauri::async_runtime::spawn(async move {
-        let (write, read) = ws_stream.split();
-        let manager = window.state::<ConnectionManager>();
-        manager.0.lock().await.insert(id, write);
-        window
-            .state::<ReplayBuffers>()
-            .0
-            .lock()
-            .await
-            .insert(id, ConnectionBuffer::new(replay_capacity));
-        read.for_each(move |message| {
-            let window_ = window.clone();
+        let reading = read.for_each(|message| {
+            let webview_ = webview.clone();
             let on_message_ = on_message.clone();
             async move {
                 if let Ok(Message::Close(_)) = message {
-                    let manager = window_.state::<ConnectionManager>();
+                    let manager = webview_.state::<ConnectionManager>();
                     manager.0.lock().await.remove(&id);
                 }
 
@@ -331,7 +440,7 @@ async fn connect<R: Runtime>(
                 };
 
                 let envelope = {
-                    let buffers = window_.state::<ReplayBuffers>();
+                    let buffers = webview_.state::<ReplayBuffers>();
                     let mut buffers = buffers.0.lock().await;
                     match buffers.buffers.get_mut(&id) {
                         Some(buffer) => buffer.push(response),
@@ -341,8 +450,22 @@ async fn connect<R: Runtime>(
 
                 let _ = on_message_.send(envelope);
             }
-        })
-        .await;
+        });
+        let read_to_the_end = page.run(reading).await;
+        // Also after a failed read: the writer alone keeps the socket open.
+        webview
+            .state::<ConnectionManager>()
+            .0
+            .lock()
+            .await
+            .remove(&id);
+        if let Err(replaced) = read_to_the_end {
+            webview.state::<ReplayBuffers>().0.lock().await.remove(id);
+            // The page is gone, so nobody hears this. If it isn't, it has to
+            // know that the connection is.
+            let message = serde_json::to_value(replaced).unwrap();
+            let _ = on_message.send(serde_json::json!({ "seq": 0, "message": message }));
+        }
     });
 
     Ok(id)
@@ -385,23 +508,21 @@ async fn send(
     id: Id,
     message: WebSocketMessage,
 ) -> Result<()> {
-    if let Some(write) = manager.0.lock().await.get_mut(&id) {
-        write
-            .send(match message {
-                WebSocketMessage::Text(t) => Message::Text(t.into()),
-                WebSocketMessage::Binary(t) => Message::Binary(t.into()),
-                WebSocketMessage::Ping(t) => Message::Ping(t.into()),
-                WebSocketMessage::Pong(t) => Message::Pong(t.into()),
-                WebSocketMessage::Close(t) => Message::Close(t.map(|v| ProtocolCloseFrame {
-                    code: v.code.into(),
-                    reason: v.reason.into(),
-                })),
-            })
-            .await?;
-        Ok(())
-    } else {
-        Err(Error::ConnectionNotFound(id))
-    }
+    let connection = manager.0.lock().await.get(&id).cloned();
+    let Connection { writer, mut page } = connection.ok_or(Error::ConnectionNotFound(id))?;
+    let message = match message {
+        WebSocketMessage::Text(t) => Message::Text(t.into()),
+        WebSocketMessage::Binary(t) => Message::Binary(t.into()),
+        WebSocketMessage::Ping(t) => Message::Ping(t.into()),
+        WebSocketMessage::Pong(t) => Message::Pong(t.into()),
+        WebSocketMessage::Close(t) => Message::Close(t.map(|v| ProtocolCloseFrame {
+            code: v.code.into(),
+            reason: v.reason.into(),
+        })),
+    };
+    page.run(async { writer.lock().await.send(message).await })
+        .await??;
+    Ok(())
 }
 
 pub fn init<R: Runtime>() -> TauriPlugin<R> {
@@ -444,8 +565,16 @@ where
     }
 
     pub fn build(self) -> TauriPlugin<R> {
+        let commands: Box<dyn Fn(Invoke<R>) -> bool + Send + Sync> =
+            Box::new(tauri::generate_handler![send, recover]);
         PluginBuilder::new("websocket")
-            .invoke_handler(tauri::generate_handler![connect, send, recover])
+            .invoke_handler(move |invoke| match invoke.message.command() {
+                "connect" => {
+                    invoke_connect(invoke);
+                    true
+                }
+                _ => commands(invoke),
+            })
             .setup(|app, _api| {
                 #[cfg(any(feature = "rustls-tls", feature = "rustls-tls-native-roots"))]
                 if (self.tls_connector.is_none()
@@ -458,6 +587,7 @@ where
 
                 app.manage(ConnectionManager::default());
                 app.manage(ReplayBuffers::default());
+                app.manage(Pages::default());
 
                 if let Some(cb) = self.merge_headers {
                     app.manage(cb);
@@ -470,6 +600,12 @@ where
                 ))]
                 app.manage(TlsConnector(Mutex::new(self.tls_connector)));
                 Ok(())
+            })
+            .on_page_load(|webview, payload| {
+                // Runs before the new page's first script.
+                if payload.event() == PageLoadEvent::Started {
+                    webview.state::<Pages>().replace(webview.label());
+                }
             })
             .build()
     }

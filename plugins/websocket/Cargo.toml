@@ -35,6 +35,10 @@ rustls = { version = "0.23", default-features = false, features = [
   "aws_lc_rs",
 ], optional = true }
 
+[dev-dependencies]
+tauri = { workspace = true, features = ["test"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+
 [features]
 default = ["rustls-tls"]
 native-tls = ["tokio-tungstenite/native-tls"]
